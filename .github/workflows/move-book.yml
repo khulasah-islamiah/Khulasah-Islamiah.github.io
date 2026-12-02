@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       book:
-        description: "รหัสหนังสือ (ดูได้ที่หน้า #admin ของเว็บ) เช่น al-risala-1"
+        description: "รหัสหนังสือ (ดูได้ที่หน้า #admin ของเว็บ) เช่น al-risala"
         required: true
         type: string
       to:
