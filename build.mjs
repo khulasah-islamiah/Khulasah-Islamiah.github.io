@@ -1,8 +1,10 @@
 // Khulasah Islamiah — static site builder (no dependencies).
 // Usage:  node build.mjs          -> builds dist/ (website)
-//         node build.mjs --pdf    -> also renders one two-language dist/pdf/<slug>.pdf per book with Playwright (if installed)
+//         node build.mjs --pdf    -> also renders the Thai and Jawi PDFs of books that have no ready-made one, with Playwright (if installed)
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
 
 const ROOT = path.dirname(new URL(import.meta.url).pathname);
 const DIST = path.join(ROOT, 'dist');
@@ -87,20 +89,50 @@ const books = fs.readdirSync(path.join(ROOT, 'books'))
   .map(f => parseBook(path.join(ROOT, 'books', f)))
   .sort((a, b) => (a.sample - b.sample) || (b.added || '').localeCompare(a.added || '') || a.slug.localeCompare(b.slug, 'en', { numeric: true }));
 
-// One PDF per book holding both languages. A ready-made pdf/<slug>.pdf wins; otherwise one is generated with --pdf.
+// Every book is offered as two PDFs: dist/pdf/<slug>-th.pdf (Thai) and dist/pdf/<slug>-jawi.pdf (Jawi). For each one, in order:
+//   1. a ready-made pdf/<slug>-th.pdf / pdf/<slug>-jawi.pdf
+//   2. split from the two-language pdf/<slug>.pdf (left pages Jawi, right pages Thai) by tools/split_pdf.py
+//   3. generated from the Markdown summary with --pdf
+// The two-language file is still published at its old address so that links shared earlier keep working.
+const pdfName = (b, lang) => `${b.slug}-${lang === 'ms' ? 'jawi' : 'th'}.pdf`;
+const distPdf = name => path.join(DIST, 'pdf', name);
+const warn = msg => console.warn(process.env.GITHUB_ACTIONS ? `::warning::${msg}` : `  ! ${msg}`);
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(path.join(DIST, 'pdf'), { recursive: true });
 for (const dir of ['assets', 'covers']) if (fs.existsSync(path.join(ROOT, dir))) fs.cpSync(path.join(ROOT, dir), path.join(DIST, dir), { recursive: true, filter: f => !f.endsWith('logo-original.png') });
 for (const b of books) if (b.cover && !fs.existsSync(path.join(ROOT, b.cover))) { console.warn(`  ! ${b.slug}: cover not found: ${b.cover}`); delete b.cover; }
 const wantPdf = process.argv.includes('--pdf');
-for (const b of books) {
+const run = (cmd, args) => new Promise(done => {
+  const p = spawn(cmd, args), r = { stdout: '', stderr: '' };
+  p.stdout.on('data', d => r.stdout += d);
+  p.stderr.on('data', d => r.stderr += d);
+  p.on('error', e => done({ ...r, status: -1, stderr: String(e) }));
+  p.on('close', status => done({ ...r, status }));
+});
+async function preparePdf(b) {
   const own = path.join(ROOT, 'pdf', `${b.slug}.pdf`);
-  if (fs.existsSync(own)) fs.copyFileSync(own, path.join(DIST, 'pdf', `${b.slug}.pdf`));
+  const both = fs.existsSync(own);
+  if (both) fs.copyFileSync(own, distPdf(`${b.slug}.pdf`));
+  const ready = LANGS.filter(l => fs.existsSync(path.join(ROOT, 'pdf', pdfName(b, l))));
+  if (both && ready.length < LANGS.length) {
+    const r = await run('python3', [path.join(ROOT, 'tools', 'split_pdf.py'), own, distPdf(pdfName(b, 'th')), distPdf(pdfName(b, 'ms'))]);
+    if (r.status === 3) warn(`${b.slug}: ${r.stderr.trim()}; offering the two-language file as it is`);
+    else if (r.status !== 0) throw new Error(`${b.slug}: could not split the PDF (needs python3 and "pip install pypdf")\n${r.stderr}`);
+    else console.log(`  split ${b.slug}.pdf → Thai / Jawi pages: ${r.stdout.trim()}`);
+  }
+  for (const l of ready) fs.copyFileSync(path.join(ROOT, 'pdf', pdfName(b, l)), distPdf(pdfName(b, l)));
 }
+// Splitting a big book takes about a minute, so do one book per CPU at a time.
+const queue = [...books];
+await Promise.all(Array.from({ length: os.cpus().length }, async () => { while (queue.length) await preparePdf(queue.shift()); }));
 
 // ---------- write site ----------
 function writeSite() {
-for (const b of books) if (fs.existsSync(path.join(DIST, 'pdf', `${b.slug}.pdf`))) b.pdf = `pdf/${b.slug}.pdf`;
+const pdfInfo = name => fs.existsSync(distPdf(name)) ? { url: `pdf/${name}`, mb: Math.max(0.1, fs.statSync(distPdf(name)).size / 1e6).toFixed(1) } : undefined;
+for (const b of books) {
+  b.pdf = { th: pdfInfo(pdfName(b, 'th')), ms: pdfInfo(pdfName(b, 'ms')) };
+  if (!b.pdf.th && !b.pdf.ms) b.pdf = { both: pdfInfo(`${b.slug}.pdf`) };
+}
 const template = fs.readFileSync(path.join(ROOT, 'src', 'template.html'), 'utf8');
 const site = fs.existsSync(path.join(ROOT, 'site.json')) ? JSON.parse(fs.readFileSync(path.join(ROOT, 'site.json'), 'utf8')) : {};
 const data = JSON.stringify({ site, categories, books }).replace(/</g, '\\u003c');
@@ -126,15 +158,17 @@ if (wantPdf) {
   const tab = await browser.newPage();
   const HEAD = { th: 'ภาษาไทย', ms: 'بهاس ملايو (جاوي)' };
   for (const b of books) {
-    const out = path.join(DIST, 'pdf', `${b.slug}.pdf`);
-    if (fs.existsSync(out)) continue;
+    if (fs.existsSync(distPdf(`${b.slug}.pdf`))) continue;
     const part = lang => {
       const rtl = lang === 'ms';
       return `<section class="part ${lang}" lang="${rtl ? 'ms-Arab' : 'th'}" dir="${rtl ? 'rtl' : 'ltr'}">
 <div class="parthead"><span class="ttl2">${esc(b['title_' + lang] || '')}</span><span class="lang">${HEAD[lang]}</span></div>
 ${b.summary[lang].html}</section>`;
     };
-    const html = `<!doctype html><html lang="th"><head><meta charset="utf-8">
+    for (const lang of LANGS) {
+    const out = distPdf(pdfName(b, lang));
+    if (fs.existsSync(out)) continue;
+    const html = `<!doctype html><html lang="${lang === 'ms' ? 'ms-Arab' : 'th'}"><head><meta charset="utf-8">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Noto+Naskh+Arabic:wght@400;700&family=Noto+Sans+Thai:wght@400;700&display=swap">
 <style>@page{size:A5;margin:18mm 16mm}body{font-family:"Noto Sans Thai",sans-serif;font-size:11pt;line-height:1.7;color:#111;margin:0}
 .ar{font-family:"Amiri",serif}
@@ -152,13 +186,13 @@ blockquote{margin:4mm 0;padding:2mm 4mm;border-inline-start:2px solid #b5503b;ba
 <span class="th">${esc(b.title_th)}</span><p>${esc(b.author_th)}</p>
 <span class="ms" dir="rtl">${esc(b.title_ms)}</span><p class="ms" dir="rtl" style="font-weight:400;font-size:11pt">${esc(b.author_ms)}</p>
 <span class="brand">Khulasah Islamiah · <span class="ar">خلاصة إسلامية</span></span></div>
-${part('th')}
-${part('ms')}
+${part(lang)}
 </body></html>`;
     await tab.setContent(html, { waitUntil: 'networkidle' });
     await tab.evaluate(() => document.fonts.ready);
     await tab.pdf({ path: out, format: 'A5', printBackground: true, preferCSSPageSize: true });
     console.log(`  pdf → ${path.relative(ROOT, out)}`);
+    }
   }
   await browser.close();
   }
