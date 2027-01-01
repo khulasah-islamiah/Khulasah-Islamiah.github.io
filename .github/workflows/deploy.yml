@@ -18,6 +18,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install pypdf==6.21.4
       - run: npm install
       - run: npx playwright install --with-deps chromium
       - run: npm run build:pdf
